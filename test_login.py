@@ -64,4 +64,6 @@ def run_test():
     return success
 
 if __name__ == "__main__":
+    from starrail_tools.utils.elevation import ensure_admin
+    ensure_admin()
     run_test()

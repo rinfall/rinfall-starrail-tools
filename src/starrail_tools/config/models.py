@@ -25,11 +25,16 @@ class SystemConfig(BaseModel):
     )
     log_level: str = Field(default="INFO", description="日志等级")
 
+class DailyTrainingConfig(BaseModel):
+    target: str = Field(default="login", description="login、any 或任务标题片段")
+    max_claims: int = Field(default=1, ge=1, le=8, description="单次最多领取几个任务")
+
 class AppConfig(BaseModel):
     game: GameConfig = Field(default_factory=GameConfig)
     account: AccountConfig = Field(default_factory=AccountConfig)
     stamina: StaminaConfig = Field(default_factory=StaminaConfig)
     system: SystemConfig = Field(default_factory=SystemConfig)
+    daily_training: DailyTrainingConfig = Field(default_factory=DailyTrainingConfig)
 
     @classmethod
     def load(cls, path: str | Path = "config.yaml") -> "AppConfig":

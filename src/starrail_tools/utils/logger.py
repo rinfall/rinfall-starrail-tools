@@ -3,6 +3,11 @@ from loguru import logger
 
 def setup_logger(level: str = "INFO"):
     """配置控制台与文件日志输出"""
+    if hasattr(sys.stderr, "reconfigure"):
+        try:
+            sys.stderr.reconfigure(encoding="utf-8")
+        except Exception:
+            pass
     logger.remove()
     
     log_format = (

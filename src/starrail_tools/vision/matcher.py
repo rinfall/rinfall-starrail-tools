@@ -65,11 +65,8 @@ class TemplateMatcher:
         if sh < th or sw < tw:
             return MatchResult(False, 0.0, 0.0, 0.0)
 
-        if mask is not None:
-            # 带掩码的归一化互相关匹配
-            res = cv2.matchTemplate(gray_screen, template, cv2.TM_CCORR_NORMED, mask=mask)
-        else:
-            res = cv2.matchTemplate(gray_screen, template, cv2.TM_CCOEFF_NORMED)
+        # TM_CCOEFF_NORMED 对整体亮度不敏感，不会在平坦/高亮区域产生接近 1 的假阳性
+        res = cv2.matchTemplate(gray_screen, template, cv2.TM_CCOEFF_NORMED)
 
         min_val, max_val, min_loc, max_loc = cv2.minMaxLoc(res)
         confidence = float(max_val)

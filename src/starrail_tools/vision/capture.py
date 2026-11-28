@@ -5,8 +5,57 @@ import cv2
 from starrail_tools.core.window import WindowManager
 from starrail_tools.utils.logger import logger
 
+# 显式声明 64 位 Windows API 参数类型，防止指针溢出 (int too long to convert)
+user32 = ctypes.windll.user32
+gdi32 = ctypes.windll.gdi32
+
+gdi32.GetDIBits.argtypes = [
+    wintypes.HDC,
+    wintypes.HBITMAP,
+    wintypes.UINT,
+    wintypes.UINT,
+    ctypes.c_void_p,
+    ctypes.c_void_p,
+    wintypes.UINT
+]
+gdi32.GetDIBits.restype = ctypes.c_int
+
+user32.PrintWindow.argtypes = [
+    wintypes.HWND,
+    wintypes.HDC,
+    wintypes.UINT
+]
+user32.PrintWindow.restype = wintypes.BOOL
+
+gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+gdi32.CreateCompatibleDC.restype = wintypes.HDC
+gdi32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+gdi32.SelectObject.restype = wintypes.HGDIOBJ
+gdi32.BitBlt.argtypes = [
+    wintypes.HDC,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    wintypes.HDC,
+    ctypes.c_int,
+    ctypes.c_int,
+    wintypes.DWORD,
+]
+gdi32.BitBlt.restype = wintypes.BOOL
+gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+gdi32.DeleteObject.restype = wintypes.BOOL
+gdi32.DeleteDC.argtypes = [wintypes.HDC]
+gdi32.DeleteDC.restype = wintypes.BOOL
+user32.GetDC.argtypes = [wintypes.HWND]
+user32.GetDC.restype = wintypes.HDC
+user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+user32.ReleaseDC.restype = ctypes.c_int
+
 class ScreenCapture:
-    """Windows 静默后台截图器 (支持被遮挡时截图)"""
+    """Windows 前台游戏客户区截图器。失焦时拒绝截取其他应用。"""
 
     def __init__(self, window_manager: WindowManager):
         self.wm = window_manager
@@ -14,11 +63,14 @@ class ScreenCapture:
     def capture(self) -> np.ndarray | None:
         """
         截取游戏客户区画面，返回 OpenCV BGR 格式的 numpy.ndarray
+        采用前台屏幕区域截取：游戏窗口需处于前台可见状态。
         """
+        if not self.wm.is_foreground():
+            return None
         self.wm.update_client_rect()
         hwnd = self.wm.hwnd
         if not hwnd:
-            logger.warning("截图失败: 未找到游戏窗口句柄")
+            logger.debug("截图跳过: 未找到游戏窗口句柄 (游戏可能正在启动中)")
             return None
 
         rect = self.wm.client_rect
@@ -30,17 +82,18 @@ class ScreenCapture:
         user32 = ctypes.windll.user32
         gdi32 = ctypes.windll.gdi32
 
-        hwnd_dc = user32.GetDC(hwnd)
-        mem_dc = gdi32.CreateCompatibleDC(hwnd_dc)
-        bitmap = gdi32.CreateCompatibleBitmap(hwnd_dc, w, h)
-        gdi32.SelectObject(mem_dc, bitmap)
+        # 直接从桌面 DC 拷贝窗口客户区所在区域，避免 PrintWindow 对 DirectX
+        # 游戏失败后 BitBlt 窗口 DC 抓到桌面或黑屏的问题。
+        screen_dc = user32.GetDC(None)
+        mem_dc = gdi32.CreateCompatibleDC(screen_dc)
+        bitmap = gdi32.CreateCompatibleBitmap(screen_dc, w, h)
+        old_bitmap = gdi32.SelectObject(mem_dc, bitmap)
 
-        # PW_CLIENTONLY (1) | PW_RENDERFULLCONTENT (2) = 3
-        # 支持在窗口被部分遮挡时完整截取内容
-        success = user32.PrintWindow(hwnd, mem_dc, 3)
-        if not success:
-            # 降级尝试 BitBlt
-            gdi32.BitBlt(mem_dc, 0, 0, w, h, hwnd_dc, 0, 0, 0x00CC0020)  # SRCCOPY
+        gdi32.BitBlt(
+            mem_dc, 0, 0, w, h,
+            screen_dc, rect.left, rect.top,
+            0x00CC0020,  # SRCCOPY
+        )
 
         # 提取位图数据到内存缓冲区
         bmp_info = np.zeros(1, dtype=[
@@ -64,17 +117,21 @@ class ScreenCapture:
         bmp_info['biCompression'] = 0
 
         buffer = np.empty((h, w, 4), dtype=np.uint8)
-        gdi32.GetDIBits(
+        gdi32.SelectObject(mem_dc, old_bitmap)
+        rows = gdi32.GetDIBits(
             mem_dc, bitmap, 0, h,
-            buffer.ctypes.data,
-            bmp_info.ctypes.data,
+            ctypes.c_void_p(buffer.ctypes.data),
+            ctypes.c_void_p(bmp_info.ctypes.data),
             0  # DIB_RGB_COLORS
         )
 
         # 释放 GDI 句柄，防止内存泄露
         gdi32.DeleteObject(bitmap)
         gdi32.DeleteDC(mem_dc)
-        user32.ReleaseDC(hwnd, hwnd_dc)
+        user32.ReleaseDC(None, screen_dc)
+
+        if rows != h or not self.wm.is_foreground():
+            return None
 
         # BGRA -> BGR
         img_bgr = cv2.cvtColor(buffer, cv2.COLOR_BGRA2BGR)

@@ -31,3 +31,6 @@ rst = "starrail_tools.main:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"starrail_tools.tasks" = ["materials.json", "power*.png"]

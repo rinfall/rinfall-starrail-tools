@@ -1,4 +1,4 @@
-import subprocess
+import os
 import time
 from pathlib import Path
 from starrail_tools.tasks.base import BaseTask
@@ -30,14 +30,15 @@ class LoginTask(BaseTask):
             return False
 
         try:
-            subprocess.Popen([str(game_path)], cwd=str(game_path.parent))
+            # 使用 Windows 原生 Shell 执行启动，支持 StarRail.exe 的管理员提权请求
+            os.startfile(str(game_path))
             logger.info(f"已拉起游戏进程，等待窗口创建 (最长 {self.config.game.launch_timeout} 秒)...")
         except Exception as e:
             logger.error(f"拉起游戏失败: {e}")
             return False
 
-        deadline = time.time() + self.config.game.launch_timeout
-        while time.time() < deadline:
+        deadline = time.monotonic() + self.config.game.launch_timeout
+        while time.monotonic() < deadline:
             if self.wm.find_window():
                 logger.info("成功捕获游戏窗口句柄！")
                 time.sleep(3.0)  # 等待渲染引擎初始化
@@ -49,47 +50,73 @@ class LoginTask(BaseTask):
         return False
 
     def _handle_login_flow(self) -> bool:
-        deadline = time.time() + 180  # 最长 3 分钟完成进入大世界
-        logger.info("开始监测并推进登录流程...")
-
-        while time.time() < deadline:
-            state = self.fsm.detect_state()
-            logger.debug(f"当前登录阶段指纹: {state.name}")
-
+        deadline = time.monotonic() + 120
+        logger.info("开始监测登录流程：总限时120秒，标题页最多点击3次")
+        self.wm.activate()
+        last_state = None
+        title_clicks = 0
+        last_click = 0.0
+        unknown_since = None
+        foreground_lost = None
+        while time.monotonic() < deadline:
+            now = time.monotonic()
+            if not self.wm.is_running():
+                logger.error("登录过程中游戏窗口已关闭")
+                return False
+            if not self.wm.is_foreground():
+                foreground_lost = foreground_lost or now
+                if now - foreground_lost > 15:
+                    logger.error("游戏失焦超过15秒，停止等待；不会抢回前台")
+                    return False
+                time.sleep(0.5)
+                continue
+            foreground_lost = None
+            img = self.capture.capture()
+            if img is None:
+                logger.error("无法捕获前台游戏画面")
+                return False
+            state = self.fsm.detect_state(img)
+            texts = self.fsm.last_texts
+            if state != last_state:
+                logger.info(f"登录页面: {state.name}")
+                last_state = state
             if state == PageState.MAIN_WORLD:
-                logger.info("✅ 成功进入大世界！角色已就绪。")
+                logger.info("成功进入大世界，HUD已就绪")
                 return True
-
-            elif state == PageState.LOGIN_TITLE:
-                logger.info("处于标题界面，点击进入游戏...")
-                self.input.click(0.5, 0.67, after_sleep=2.5)
-
-            elif state == PageState.LOGIN_CREDENTIALS:
-                if self.config.account.auto_login:
-                    logger.info("处于账密输入页，执行自动填充...")
-                    self._fill_credentials()
-                else:
-                    logger.warning("需要输入账号密码，但未开启 auto_login，等待用户手动登录...")
-                    time.sleep(3.0)
-
-            elif state == PageState.LOGIN_CAPTCHA:
-                logger.warning("⚠️ 检测到滑块拼图验证码！请在游戏窗口中手动滑动完成验证 (限时 120 秒)...")
-                time.sleep(3.0)
-
+            if state in (PageState.LOGIN_CREDENTIALS, PageState.LOGIN_CAPTCHA):
+                logger.error("需要手动登录或完成验证码，已停止自动输入")
+                return False
+            if state == PageState.LOGIN_TITLE and now - last_click >= 6:
+                if title_clicks >= 3:
+                    logger.error("标题页点击3次仍未推进，停止无效重复")
+                    return False
+                # 开始游戏与点击进入是两种布局，使用本帧OCR定位按钮。
+                button = next((self.ocr.find_in(texts, name, region=(0.2, 0.6, 0.8, 0.98))
+                               for name in ("开始游戏", "点击进入", "进入游戏")
+                               if self.ocr.find_in(texts, name, region=(0.2, 0.6, 0.8, 0.98))), None)
+                if button is None:
+                    return False
+                if self.input.click(button.center_rx, button.center_ry, jitter=0, after_sleep=0.8) is False:
+                    return False
+                title_clicks += 1
+                last_click = time.monotonic()
+                logger.info(f"点击登录入口 ({title_clicks}/3)")
             elif state == PageState.POPUP_DIALOG:
-                logger.info("检测到登录弹窗/协议，尝试确认关闭...")
-                # 优先点击“同意并继续”或按 ESC
-                agree_box = self.ocr.find_text(self.capture.capture(), "同意")
-                if agree_box:
-                    self.input.click(agree_box.center_rx, agree_box.center_ry, after_sleep=1.0)
+                # 只消除已知的非认证浮层；协议和账号页面留给用户。
+                if self.ocr.find_in(texts, "点击空白"):
+                    self.input.press_key("esc", after_sleep=0.6)
                 else:
-                    self.input.press_key("esc", after_sleep=1.0)
-
+                    logger.error("出现需要人工确认的登录弹窗")
+                    return False
+            if state == PageState.UNKNOWN:
+                unknown_since = unknown_since or now
+                if now - unknown_since > 35:
+                    logger.error("未知页面持续35秒，停止并保留现场")
+                    return False
             else:
-                # 过渡阶段（黑屏加载或过场动画），盲点屏幕中心推进
-                self.input.click(0.5, 0.5, after_sleep=1.5)
-
-        logger.error("登录超时，未能顺利进入大世界")
+                unknown_since = None
+            time.sleep(0.8)
+        logger.error("登录总等待超时120秒")
         return False
 
     def _fill_credentials(self):

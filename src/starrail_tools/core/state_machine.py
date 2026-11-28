@@ -1,111 +1,93 @@
 from enum import Enum, auto
 import time
-from starrail_tools.core.window import WindowManager
-from starrail_tools.core.input import InputController
-from starrail_tools.vision.capture import ScreenCapture
-from starrail_tools.vision.matcher import TemplateMatcher
-from starrail_tools.vision.ocr import OcrEngine
+
+from starrail_tools.vision.ocr import OcrEngine, TextMatch
 from starrail_tools.utils.logger import logger
+
 
 class PageState(Enum):
     UNKNOWN = auto()
-    LOGIN_TITLE = auto()          # 登录标题界面（有“开始游戏”/“点击进入”）
-    LOGIN_CREDENTIALS = auto()    # 账号密码输入弹窗
-    LOGIN_CAPTCHA = auto()        # 滑块拼图阻断
-    MAIN_WORLD = auto()           # 可自由行动的大世界
-    GUIDE_PAGE = auto()           # 星际和平指南 / 生存索引
-    TEAM_PREPARE = auto()         # 副本编队准备界面（有“开始挑战”）
-    IN_BATTLE = auto()            # 战斗进行中
-    BATTLE_SETTLE = auto()        # 战斗结算页（有“再次挑战”或“退出战斗”）
-    POPUP_DIALOG = auto()         # 阻断性弹窗（签到、公告、月卡、更新提示）
+    LOGIN_TITLE = auto()
+    LOGIN_CREDENTIALS = auto()
+    LOGIN_CAPTCHA = auto()
+    MAIN_WORLD = auto()
+    GUIDE_PAGE = auto()
+    DAILY_TRAINING = auto()
+    PHONE_MENU = auto()
+    RETURN_CONFIRM = auto()
+    EXIT_CONFIRM = auto()
+    TEAM_PREPARE = auto()
+    IN_BATTLE = auto()
+    BATTLE_SETTLE = auto()
+    POPUP_DIALOG = auto()
+
+
+def classify_text(matches: list[TextMatch]) -> PageState:
+    """UID 也出现在指南、菜单和加载页，不能独自判定大世界。"""
+    def has(text, region=(0, 0, 1, 1), exact=False):
+        return OcrEngine.find_in(matches, text, region=region, exact=exact) is not None
+
+    if has("请拖动滑块"):
+        return PageState.LOGIN_CAPTCHA
+    if has("确认退出游戏", (0.3, 0.25, 0.7, 0.7)):
+        return PageState.EXIT_CONFIRM
+    if has("是否返回登录页面", (0.25, 0.3, 0.75, 0.65)):
+        return PageState.RETURN_CONFIRM
+    if has("请输入密码") or has("其他账号"):
+        return PageState.LOGIN_CREDENTIALS
+    if has("每日实训", (0, 0, 0.3, 0.15)):
+        return PageState.DAILY_TRAINING
+    if has("星际和平指南", (0, 0, 0.3, 0.15)) or has("生存索引", (0, 0, 0.3, 0.15)):
+        return PageState.GUIDE_PAGE
+    if has("开拓等级", (0.6, 0, 1, 0.3)) and has("角色", (0.6, 0.3, 1, 0.95)):
+        return PageState.PHONE_MENU
+    if any(has(t, (0.2, 0.6, 0.8, 0.98)) for t in ("点击进入", "开始游戏", "进入游戏")):
+        return PageState.LOGIN_TITLE
+    if has("再次挑战") or has("退出战斗"):
+        return PageState.BATTLE_SETTLE
+    if has("开始挑战", (0.5, 0.65, 1, 1)):
+        return PageState.TEAM_PREPARE
+    if has("UID", (0, 0.92, 0.3, 1)) and has("Enter", (0, 0.8, 0.2, 0.95)):
+        return PageState.MAIN_WORLD
+    if has("点击空白") or has("同意并继续"):
+        return PageState.POPUP_DIALOG
+    return PageState.UNKNOWN
+
 
 class StateMachine:
-    """页面指纹状态机与自愈调度器"""
-
-    def __init__(
-        self,
-        window_manager: WindowManager,
-        capture: ScreenCapture,
-        input_controller: InputController,
-        matcher: TemplateMatcher,
-        ocr: OcrEngine
-    ):
+    def __init__(self, window_manager, capture, input_controller, matcher, ocr):
         self.wm = window_manager
         self.capture = capture
         self.input = input_controller
         self.matcher = matcher
         self.ocr = ocr
+        self.last_texts: list[TextMatch] = []
 
-    def detect_state(self) -> PageState:
-        """根据当前游戏截图分析页面状态指纹"""
-        img = self.capture.capture()
-        if img is None:
-            return PageState.UNKNOWN
-
-        # 1. 检查是否在战斗中 (右上角自动战斗图标 / 技能按键)
-        battle_match = self.matcher.match(img, "btn_auto_battle", threshold=0.80)
-        if battle_match.found:
+    def detect_state(self, img=None, *, texts=None) -> PageState:
+        if texts is None:
+            if img is None:
+                img = self.capture.capture()
+            if img is None:
+                self.last_texts = []
+                return PageState.UNKNOWN
+            texts = self.ocr.read_all(img)
+        self.last_texts = texts
+        state = classify_text(texts)
+        if state != PageState.UNKNOWN or img is None:
+            return state
+        battle = self.matcher.match(img, "btn_auto_battle", threshold=0.9)
+        if battle.found and battle.center_rx > 0.7 and battle.center_ry < 0.2:
             return PageState.IN_BATTLE
-
-        # 2. 检查是否在结算页面 (再次挑战 / 退出战斗图标)
-        again_match = self.matcher.match(img, "btn_again", threshold=0.80)
-        quit_battle_match = self.matcher.match(img, "btn_quit_battle", threshold=0.80)
-        if again_match.found or quit_battle_match.found:
-            return PageState.BATTLE_SETTLE
-
-        # 3. 检查是否在编队界面 (右下角“开始挑战”)
-        team_match = self.matcher.match(img, "btn_start_challenge", threshold=0.80)
-        if team_match.found:
-            return PageState.TEAM_PREPARE
-
-        # 4. 检查是否在大世界 (左上角小地图 / 手机菜单图标)
-        minimap_match = self.matcher.match(img, "icon_minimap", threshold=0.75)
-        if minimap_match.found:
-            return PageState.MAIN_WORLD
-
-        # 5. 检查登录相关页面 (通过 OCR)
-        # 优先检测滑块验证码
-        if self.ocr.find_text(img, "请拖动滑块完成拼图", confidence_thresh=0.7):
-            return PageState.LOGIN_CAPTCHA
-
-        if self.ocr.find_text(img, "点击进入", confidence_thresh=0.7) or \
-           self.ocr.find_text(img, "开始游戏", confidence_thresh=0.7):
-            return PageState.LOGIN_TITLE
-
-        if self.ocr.find_text(img, "请输入密码", confidence_thresh=0.7) or \
-           self.ocr.find_text(img, "其他账号", confidence_thresh=0.7):
-            return PageState.LOGIN_CREDENTIALS
-
-        # 6. 检查是否在生存索引界面
-        if self.ocr.find_text(img, "生存索引", confidence_thresh=0.7) or \
-           self.ocr.find_text(img, "星际和平指南", confidence_thresh=0.7):
-            return PageState.GUIDE_PAGE
-
-        # 7. 检查通用弹窗（包含“确认”、“取消”、“同意并继续”等）
-        if self.ocr.find_text(img, "同意并继续", confidence_thresh=0.7) or \
-           self.ocr.find_text(img, "确认", confidence_thresh=0.7):
-            return PageState.POPUP_DIALOG
-
         return PageState.UNKNOWN
 
-    def ensure_state(self, target_state: PageState, max_retries: int = 6, interval: float = 1.0) -> bool:
-        """
-        断言并尝试将画面自愈恢复至指定状态
-        若检测到意外弹窗，自动发送 ESC 进行回退自愈
-        """
-        for i in range(max_retries):
-            current = self.detect_state()
-            logger.debug(f"[{i+1}/{max_retries}] 当前状态: {current.name}, 目标状态: {target_state.name}")
-            if current == target_state:
+    def ensure_state(self, target_state, max_retries=6, interval=1.0) -> bool:
+        for _ in range(max_retries):
+            state = self.detect_state()
+            if state == target_state:
                 return True
-
-            if current == PageState.POPUP_DIALOG:
-                logger.info("检测到阻断弹窗，按 ESC 自动关闭...")
-                self.input.press_key("esc", after_sleep=1.0)
-            elif current == PageState.UNKNOWN:
-                # 盲点屏幕空白处尝试消去通知浮层
-                self.input.click(0.5, 0.2, after_sleep=0.5)
-
+            if state in (PageState.POPUP_DIALOG, PageState.GUIDE_PAGE, PageState.DAILY_TRAINING):
+                if self.input.press_key("esc") is False:
+                    return False
             time.sleep(interval)
-
+        logger.error(f"页面未达到 {target_state.name}，已停止恢复")
         return False
